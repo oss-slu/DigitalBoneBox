@@ -237,7 +237,7 @@ function imageTransform(image, frame) {
         const unflipped = [image.flipX ? 2 * cx - x : x, image.flipY ? 2 * cy - y : y];
         return [frame.x + (unflipped[0] - image.x) / sx, frame.y + (unflipped[1] - image.y) / sy];
     };
-    return { map: (point) => toScreen(toBox(point)), unmap: fromScreen, toScreen, scale: (sx + sy) / 2 };
+    return { map: (point) => toScreen(toBox(point)), unmap: fromScreen, toScreen, preservesLabelBox: rotation % 180 === 0 && sx === sy, scale: (sx + sy) / 2 };
 }
 
 /**
@@ -369,33 +369,26 @@ function distanceToBox([x, y], box) {
 
 const sameFrame = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 
-/**
- * Issue #538 (R4 in docs/rendering-validation): a linked label is drawn
- * upright so it stays readable, but its pointer lines turn with the image, so
- * on a rotated image a line that touched the label comes away from it. This
- * is how far to move the drawn label, `shown`, so that the label end of every
- * pointer line that touches the label in its own coordinates still lands on
- * the drawn label's box. The move is the smallest one that does it, so a label
- * whose lines already land on it (no rotation, or only a flip) doesn't move.
- * If no one position can reach every line, the earlier lines win.
- * @returns {[number, number]} The move in scene pixels.
- */
-function pointerLineShift(label, shown, scene) {
-    if (!scene || !Array.isArray(scene.annotations)) return [0, 0];
-    const ownBox = textBox(label);
+// Only source endpoints that already touch their own label participate.
+function attachedEnd(line, label) {
+    if (!isPointerLineFor(line, label) || line.sourceImageId !== label.sourceImageId ||
+        !isValidBox(line.sourceImageFrame) || !isValidBox(label.sourceImageFrame) ||
+        !sameFrame(line.sourceImageFrame, label.sourceImageFrame)) return -1;
+    const box = textBox(label);
+    const index = labelEndIndex(line, box);
+    return index >= 0 && distanceToBox(linePoints(line)[index], box) <= POINTER_TOUCH_TOLERANCE ? index : -1;
+}
+
+// Move the upright label as little as possible. If its box cannot contain
+// every endpoint, keep its center and clip each attached end independently.
+function pointerLineShift(label, shown, scene, transform) {
+    if (transform.preservesLabelBox || !Array.isArray(scene.annotations)) return [0, 0];
     const box = textBox(shown);
     let range = null;
     for (const line of scene.annotations) {
-        if (!line || line === label || !isPointerLineFor(line, label)) continue;
-        if (line.sourceImageId !== label.sourceImageId || !isValidBox(line.sourceImageFrame) ||
-            !sameFrame(line.sourceImageFrame, label.sourceImageFrame)) continue;
-        const points = linePoints(line);
-        if (!points) continue;
-        const end = points[labelEndIndex(line, ownBox)];
-        if (distanceToBox(end, ownBox) > POINTER_TOUCH_TOLERANCE) continue;
-        const transform = linkedTransform(line, scene);
-        if (!transform) continue;
-        const [x, y] = transform.map(end);
+        const index = attachedEnd(line, label);
+        if (index < 0) continue;
+        const [x, y] = transform.map(linePoints(line)[index]);
         // Where the box's top-left corner can be with (x, y) on or in the box.
         const reach = { x0: x - box.width, x1: x, y0: y - box.height, y1: y };
         if (!range) {
@@ -406,7 +399,8 @@ function pointerLineShift(label, shown, scene) {
             x0: Math.max(range.x0, reach.x0), x1: Math.min(range.x1, reach.x1),
             y0: Math.max(range.y0, reach.y0), y1: Math.min(range.y1, reach.y1),
         };
-        if (both.x0 <= both.x1 && both.y0 <= both.y1) range = both;
+        if (both.x0 > both.x1 || both.y0 > both.y1) return [0, 0];
+        range = both;
     }
     if (!range) return [0, 0];
     return [clamp(box.x, range.x0, range.x1) - box.x, clamp(box.y, range.y0, range.y1) - box.y];
@@ -415,8 +409,21 @@ function pointerLineShift(label, shown, scene) {
 /** A linked annotation mapped onto its image, with a label kept on its pointer lines (Issue #538). */
 function drawnLinkedAnnotation(annotation, transform, scene) {
     const mapped = mapLinkedAnnotation(annotation, transform);
-    if (annotation.type !== "text" || mapped === annotation) return mapped;
-    const [dx, dy] = pointerLineShift(annotation, mapped, scene);
+    if (mapped === annotation || transform.preservesLabelBox) return mapped;
+    if (annotation.type === "line" || annotation.type === "arrow") {
+        for (const label of scene.annotations || []) {
+            if (label?.type !== "text" || typeof label.text !== "string") continue;
+            const index = attachedEnd(annotation, label);
+            if (index < 0) continue;
+            const box = textBox(drawnLinkedAnnotation(label, transform, scene));
+            const [x, y] = mapped.points[index];
+            mapped.points[index] = [clamp(x, box.x, box.x + box.width), clamp(y, box.y, box.y + box.height)];
+            break;
+        }
+        return mapped;
+    }
+    if (annotation.type !== "text") return mapped;
+    const [dx, dy] = pointerLineShift(annotation, mapped, scene, transform);
     return dx || dy ? { ...mapped, x: mapped.x + dx, y: mapped.y + dy } : mapped;
 }
 
@@ -451,7 +458,7 @@ export function storeAnnotationGeometry(annotation, displayed, scene) {
         // pointer lines. That move is worked out again every time the label is
         // drawn, so it is taken off here instead of being stored.
         const [shiftX, shiftY] = transform
-            ? pointerLineShift(annotation, mapLinkedAnnotation(annotation, transform), scene)
+            ? pointerLineShift(annotation, mapLinkedAnnotation(annotation, transform), scene, transform)
             : [0, 0];
         const box = textBox({ ...displayed, x: displayed.x - shiftX, y: displayed.y - shiftY });
         const fontSize = box.fontSize / scale;
@@ -465,7 +472,15 @@ export function storeAnnotationGeometry(annotation, displayed, scene) {
 
     const points = annotationPoints(displayed);
     if (!points) return;
-    const stored = points.map(toStored);
+    const previous = transform && (annotation.type === "line" || annotation.type === "arrow")
+        ? annotationPoints(displayedAnnotation(annotation, scene)) : null;
+    const original = annotationPoints(annotation);
+    const stored = points.map((point, index) => {
+        // Editing another vertex or the stroke must preserve the source
+        // coordinate of a visually clipped endpoint.
+        if (previous?.[index]?.every((value, axis) => value === point[axis])) return original[index];
+        return toStored(point);
+    });
     const hasEndpoints = [annotation.x1, annotation.y1, annotation.x2, annotation.y2].every(isNumber);
     if (hasEndpoints && stored.length === 2) {
         [[annotation.x1, annotation.y1], [annotation.x2, annotation.y2]] = stored;

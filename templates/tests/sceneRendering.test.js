@@ -469,6 +469,31 @@ describe("Issue 475: line and label alignment", () => {
         }
     });
 
+    it("preserves a one-pixel gap on an untransformed image", () => {
+        const line = { ...touching, x1: touching.x1 + 1 };
+        const scene = { images: [sourceImage({})], annotations: [pairedLabel, line] };
+        const { svg } = renderScene(scene);
+        const box = drawnBox(svg);
+        expect(box).toEqual(labelBox);
+        expect(lineGap({}, line)).toBeCloseTo(1);
+    });
+
+    it.each([false, true])("keeps opposite pointers attached in either order (reverse=%s)", (reverse) => {
+        const left = { ...touching, x1: labelBox.x, x2: labelBox.x - 50 };
+        const lines = reverse ? [left, touching] : [touching, left];
+        const scene = { images: [sourceImage({ rotation: 90 })], annotations: [pairedLabel, ...lines] };
+        const { svg } = renderScene(scene);
+        const box = drawnBox(svg);
+        const drawn = svg.querySelectorAll(".scene-layer-annotations polyline");
+        expect(drawn).toHaveLength(2);
+        lines.forEach((line, index) => {
+            const [start, tip] = parsePoints(drawn[index]);
+            expect(gapTo(box, start)).toBeLessThan(0.01);
+            expectNear([tip], [[line.x2, line.y2]].map(imagePointMapper(svg)));
+        });
+        expect(drawnLabel(svg).getAttribute("transform")).toBeNull();
+    });
+
     it("leaves a label alone for a line that never touched it, or isn't its pointer line", () => {
         const apart = { ...touching, x1: labelBox.x + labelBox.width + 30 };
         const unrelated = { ...touching, source: { type: "legacy-pointer-line", boneId: "b", annotationId: "other" } };
@@ -501,12 +526,17 @@ describe("Issue 475: line and label alignment", () => {
 
     it("doesn't store the move, so saving and reopening draws the label in the same place", () => {
         const scene = { images: [sourceImage({ rotation: 90 })], annotations: [{ ...pairedLabel }, touching] };
+        const before = renderScene(scene).svg;
         const stored = { ...scene.annotations[0] };
         storeAnnotationGeometry(scene.annotations[0], displayedAnnotation(scene.annotations[0], scene), scene);
 
         expect(scene.annotations[0].x).toBeCloseTo(stored.x);
         expect(scene.annotations[0].y).toBeCloseTo(stored.y);
         const reopened = JSON.parse(JSON.stringify(scene));
-        expect(lineGap({ rotation: 90 }, reopened.annotations[1])).toBeLessThan(0.01);
+        const after = renderScene(reopened).svg;
+        expect(drawnBox(after)).toEqual(drawnBox(before));
+        const points = (svg) => parsePoints(svg.querySelector(".scene-layer-annotations polyline"));
+        expectNear(points(after), points(before));
+        expect(gapTo(drawnBox(after), points(after)[0])).toBeLessThan(0.01);
     });
 });

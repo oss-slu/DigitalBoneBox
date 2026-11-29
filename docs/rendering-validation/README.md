@@ -221,9 +221,9 @@ The second hand image (used by Hand, metacarpals and the other hand items that l
 
 **Fixed in #538.** Labels are kept upright so they stay readable, while their pointer lines turn with the image, so a line that touched the end of a long label used to land beside it once the image was turned. Across every imported item, 292 pointer lines touch their label when the image is upright; before the fix, 193 of them came loose at 45° and 241 at 90° (half of those by 17 scene px or more, at most 86).
 
-Now, when a label is drawn on its image, it is moved the smallest distance that puts the label end of each pointer line that touched it back on its box (`pointerLineShift` in `sceneCanvas.js`). A label whose lines already reach it (no rotation, or only a move, resize, crop or flip) doesn't move, and a line that never touched its label (see #468 D1) doesn't move it. The move is worked out every time the label is drawn and is never saved, so the stored scene doesn't change.
+Now, when a label is drawn on its image, it is moved the smallest distance that puts the label end of each pointer line that touched it back on its box (`pointerLineShift` in `sceneCanvas.js`). A label whose lines already reach it (no rotation, or only a move, resize, crop or flip) doesn't move, and a line that never touched its label (see #468 D1) doesn't move it. If the upright box cannot contain all attached endpoints, its center stays in place and each label-side endpoint is clipped to the box. Bone-side endpoints retain their transformed coordinates. The move is worked out every time the label is drawn and is never saved, so the stored scene doesn't change.
 
-Known limitation: resizing a label with its size handle on a rotated image can make it hop back toward its unshifted position (up to about 28 px at 90°) before its pointer line reattaches to it. This is tracked as a follow-up issue.
+Known limitation: resizing a label with its size handle on a rotated image can make it hop back toward its unshifted position (up to about 28 px at 90°) before its pointer line reattaches to it. Tracked in [#549](https://github.com/oss-slu/DigitalBoneBox/issues/549).
 
 ### R5. Labels are too small to read on a phone until you zoom in
 
