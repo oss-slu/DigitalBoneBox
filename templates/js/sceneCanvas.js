@@ -386,6 +386,8 @@ function pointerLineShift(label, shown, scene, transform) {
     const box = textBox(shown);
     let range = null;
     for (const line of scene.annotations) {
+        // Explicit pointers follow the upright label directly.
+        if (typeof line?.labelId === "string") continue;
         const index = attachedEnd(line, label);
         if (index < 0) continue;
         const [x, y] = transform.map(linePoints(line)[index]);
@@ -406,6 +408,12 @@ function pointerLineShift(label, shown, scene, transform) {
     return [clamp(box.x, range.x0, range.x1) - box.x, clamp(box.y, range.y0, range.y1) - box.y];
 }
 
+// An explicit pointer uses the label's upright coordinate system at its
+// attached end. Its other vertices use the image transform as usual.
+function labelPoint(point, fromBox, toBox, scale) {
+    return [toBox.x + (point[0] - fromBox.x) * scale, toBox.y + (point[1] - fromBox.y) * scale];
+}
+
 /** A linked annotation mapped onto its image, with a label kept on its pointer lines (Issue #538). */
 function drawnLinkedAnnotation(annotation, transform, scene) {
     const mapped = mapLinkedAnnotation(annotation, transform);
@@ -416,6 +424,10 @@ function drawnLinkedAnnotation(annotation, transform, scene) {
             const index = attachedEnd(annotation, label);
             if (index < 0) continue;
             const box = textBox(drawnLinkedAnnotation(label, transform, scene));
+            if (typeof annotation.labelId === "string") {
+                mapped.points[index] = labelPoint(linePoints(annotation)[index], textBox(label), box, transform.scale);
+                break;
+            }
             const [x, y] = mapped.points[index];
             mapped.points[index] = [clamp(x, box.x, box.x + box.width), clamp(y, box.y, box.y + box.height)];
             break;
@@ -481,6 +493,18 @@ export function storeAnnotationGeometry(annotation, displayed, scene) {
         if (previous?.[index]?.every((value, axis) => value === point[axis])) return original[index];
         return toStored(point);
     });
+    if (transform && !transform.preservesLabelBox && typeof annotation.labelId === "string" &&
+        (annotation.type === "line" || annotation.type === "arrow")) {
+        const label = scene.annotations?.find((item) => item?.type === "text" && item.id === annotation.labelId &&
+            item.sourceImageId === annotation.sourceImageId && isValidBox(item.sourceImageFrame) &&
+            sameFrame(item.sourceImageFrame, annotation.sourceImageFrame));
+        if (label) {
+            const box = textBox(displayedAnnotation(label, scene));
+            if (distanceToBox(points[0], box) < 0.000001) {
+                stored[0] = labelPoint(points[0], box, textBox(label), 1 / scale).map(round2);
+            }
+        }
+    }
     const hasEndpoints = [annotation.x1, annotation.y1, annotation.x2, annotation.y2].every(isNumber);
     if (hasEndpoints && stored.length === 2) {
         [[annotation.x1, annotation.y1], [annotation.x2, annotation.y2]] = stored;

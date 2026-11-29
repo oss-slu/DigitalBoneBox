@@ -443,6 +443,41 @@ describe("Lines, pointer lines, and arrows (#431-#433)", () => {
         expect(annotations()[1]).toMatchObject({ x1: 180, y1: 130, x2: 420, y2: 200 });
     });
 
+    it("attaches a pointer created at 90 degrees through rotation and reopening", async () => {
+        const frame = { x: 100, y: 100, width: 200, height: 200 };
+        await openBlankScene({
+            images: [{ id: "img", src: "/images/bone.png", ...frame }],
+            annotations: [{ id: "label", type: "text", text: "Wide label", x: 140, y: 190,
+                fontSize: 20, sourceImageId: "img", sourceImageFrame: frame }],
+        });
+        const rotate = (button) => {
+            clickAt(document.querySelector(".scene-image-object"), [120, 120]);
+            click(button);
+        };
+        const expectPointer = (tip) => {
+            const label = annotationNode(0);
+            expect(label.getAttribute("transform")).toBeNull();
+            const center = Number(label.getAttribute("x"));
+            const top = Number(label.getAttribute("y"));
+            const [[x, y], target] = annotationNode(1).getAttribute("points").trim().split(/\s+/)
+                .map((pair) => pair.split(",").map(Number));
+            expect(x).toBeCloseTo(center + 60);
+            expect(y).toBeCloseTo(top + 10);
+            expect(target).toEqual(tip);
+        };
+        rotate("scene-image-rotate-right-90");
+        expect(scenesModule.getActiveScene().images[0].rotation).toBe(90);
+        selectAnnotation(0);
+        click("scene-annotation-pointer");
+        clickAt(canvasSvg(), [280, 200]);
+        expectPointer([280, 200]);
+        rotate("scene-image-rotate-left-90");
+        expect(scenesModule.getActiveScene().images[0].rotation).toBe(0);
+        expectPointer([200, 120]);
+        await saveAndReopen();
+        expectPointer([200, 120]);
+    });
+
     it("keeps a pointer line on its label's edge when the label grows, and deletes it with the label (#432)", async () => {
         await openBlankScene({
             annotations: [
