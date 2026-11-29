@@ -2,7 +2,7 @@
 // Checks that scenes are drawn the way they are saved: image order, image
 // orientation, and image rotation, scaling and cropping. The visual review
 // and the defects found are in docs/rendering-validation/README.md.
-import { displayedAnnotation, objectsAt, renderScene, storeAnnotationGeometry } from "../js/sceneCanvas.js";
+import { annotationPoints, displayedAnnotation, isPointerLineFor, labelEndIndex, objectsAt, renderScene, storeAnnotationGeometry, textBox } from "../js/sceneCanvas.js";
 
 function image(id, overrides = {}) {
     return { id, src: `/api/images/${id}.jpg`, x: 0, y: 0, width: 200, height: 100, ...overrides };
@@ -492,6 +492,36 @@ describe("Issue 475: line and label alignment", () => {
             expectNear([tip], [[line.x2, line.y2]].map(imagePointMapper(svg)));
         });
         expect(drawnLabel(svg).getAttribute("transform")).toBeNull();
+    });
+
+    it("preserves Atlas pointer alignment through rotation and reload", async () => {
+        const { buildLegacyImages } = require("../../boneset-api/legacyImport");
+        const { buildLegacyAnnotations } = require("../../boneset-api/legacyAnnotations");
+        const { images } = await buildLegacyImages("atlas");
+        const { annotations } = await buildLegacyAnnotations("atlas", images, {
+            include: { labels: true, regions: true }, allImagesImported: true,
+        });
+        const labels = annotations.filter((item) => item.type === "text");
+        expect(labels.length).toBeGreaterThan(10);
+        const pairs = annotations.flatMap((line) => {
+            const label = labels.find((item) => isPointerLineFor(line, item));
+            if (!label) return [];
+            const box = textBox(label);
+            const end = labelEndIndex(line, box);
+            return [{ line, label, end, gap: gapTo(box, annotationPoints(line)[end]) }];
+        });
+        expect(pairs.length).toBeGreaterThan(10);
+        for (const rotation of [0, 45, 90, 180]) {
+            const scene = { images: images.map((item) => ({ ...item, rotation })), annotations };
+            const svg = renderScene(scene).svg;
+            expect(renderScene(JSON.parse(JSON.stringify(scene))).svg.outerHTML).toEqual(svg.outerHTML);
+            for (const { label, line, end, gap } of pairs) {
+                if (gap > 2) continue;
+                const box = textBox(displayedAnnotation(label, scene));
+                const point = annotationPoints(displayedAnnotation(line, scene))[end];
+                expect(gapTo(box, point)).toBeLessThanOrEqual(gap + 0.01);
+            }
+        }
     });
 
     it("leaves a label alone for a line that never touched it, or isn't its pointer line", () => {
