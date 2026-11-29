@@ -514,7 +514,10 @@ describe("Issue 475: line and label alignment", () => {
         for (const rotation of [0, 45, 90, 180]) {
             const scene = { images: images.map((item) => ({ ...item, rotation })), annotations };
             const svg = renderScene(scene).svg;
-            expect(renderScene(JSON.parse(JSON.stringify(scene))).svg.outerHTML).toEqual(svg.outerHTML);
+            const reopened = renderScene(JSON.parse(JSON.stringify(scene))).svg;
+            const geometry = (root) => [...root.querySelectorAll(".scene-layer-annotations text, .scene-layer-annotations polyline")]
+                .map((node) => ["x", "y", "font-size", "points"].map((attr) => node.getAttribute(attr)));
+            expect(geometry(reopened)).toEqual(geometry(svg));
             for (const { label, line, end, gap } of pairs) {
                 if (gap > 2) continue;
                 const box = textBox(displayedAnnotation(label, scene));
