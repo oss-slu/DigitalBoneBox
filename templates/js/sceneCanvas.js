@@ -379,6 +379,12 @@ function attachedEnd(line, label) {
     return index >= 0 && distanceToBox(linePoints(line)[index], box) <= POINTER_TOUCH_TOLERANCE ? index : -1;
 }
 
+// Imported PowerPoint connectors also have labelId, but their vertices
+// are recorded in the slide's image frame by the importer.
+function isEditorPointer(line) {
+    return typeof line?.labelId === "string" && !line.source;
+}
+
 // Move the upright label as little as possible. If its box cannot contain
 // every endpoint, keep its center and clip each attached end independently.
 function pointerLineShift(label, shown, scene, transform) {
@@ -387,7 +393,7 @@ function pointerLineShift(label, shown, scene, transform) {
     let range = null;
     for (const line of scene.annotations) {
         // Explicit pointers follow the upright label directly.
-        if (typeof line?.labelId === "string") continue;
+        if (isEditorPointer(line)) continue;
         const index = attachedEnd(line, label);
         if (index < 0) continue;
         const [x, y] = transform.map(linePoints(line)[index]);
@@ -424,7 +430,7 @@ function drawnLinkedAnnotation(annotation, transform, scene) {
             const index = attachedEnd(annotation, label);
             if (index < 0) continue;
             const box = textBox(drawnLinkedAnnotation(label, transform, scene));
-            if (typeof annotation.labelId === "string") {
+            if (isEditorPointer(annotation)) {
                 mapped.points[index] = labelPoint(linePoints(annotation)[index], textBox(label), box, transform.scale);
                 break;
             }
@@ -493,7 +499,7 @@ export function storeAnnotationGeometry(annotation, displayed, scene) {
         if (previous?.[index]?.every((value, axis) => value === point[axis])) return original[index];
         return toStored(point);
     });
-    if (transform && !transform.preservesLabelBox && typeof annotation.labelId === "string" &&
+    if (transform && !transform.preservesLabelBox && isEditorPointer(annotation) &&
         (annotation.type === "line" || annotation.type === "arrow")) {
         const label = scene.annotations?.find((item) => item?.type === "text" && item.id === annotation.labelId &&
             item.sourceImageId === annotation.sourceImageId && isValidBox(item.sourceImageFrame) &&
