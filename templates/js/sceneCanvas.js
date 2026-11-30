@@ -237,7 +237,7 @@ function imageTransform(image, frame) {
         const unflipped = [image.flipX ? 2 * cx - x : x, image.flipY ? 2 * cy - y : y];
         return [frame.x + (unflipped[0] - image.x) / sx, frame.y + (unflipped[1] - image.y) / sy];
     };
-    return { map: (point) => toScreen(toBox(point)), unmap: fromScreen, toScreen, scale: (sx + sy) / 2 };
+    return { map: (point) => toScreen(toBox(point)), unmap: fromScreen, toScreen, preservesLabelBox: rotation % 180 === 0 && sx === sy, scale: (sx + sy) / 2 };
 }
 
 /**
@@ -307,6 +307,39 @@ function mapLinkedAnnotation(annotation, transform) {
 }
 
 /**
+ * Whether `line` is a pointer line for `label` (Issue #432): one created for it
+ * (`labelId`), or one imported with it from the same legacy label and image.
+ */
+export function isPointerLineFor(line, label) {
+    if (!line || !label || (line.type !== "line" && line.type !== "arrow")) return false;
+    if (typeof line.labelId === "string") return line.labelId === label.id;
+    const lineSource = line.source;
+    const labelSource = label.source;
+    return Boolean(lineSource && labelSource) &&
+        lineSource.type === "legacy-pointer-line" &&
+        labelSource.type === "legacy-label" &&
+        lineSource.boneId === labelSource.boneId &&
+        lineSource.annotationId === labelSource.annotationId &&
+        line.sourceImageId === label.sourceImageId;
+}
+
+/**
+ * Which end of a displayed pointer line sits at its label: the first point of
+ * a line created for the label, otherwise whichever end is nearer the label.
+ * @returns {number} The point index.
+ */
+export function labelEndIndex(line, labelBox) {
+    const points = annotationPoints(line);
+    if (!points) return -1;
+    const last = points.length - 1;
+    if (typeof line.labelId === "string") return 0;
+    const centerX = labelBox.x + labelBox.width / 2;
+    const centerY = labelBox.y + labelBox.height / 2;
+    const distance = ([x, y]) => Math.hypot(x - centerX, y - centerY);
+    return distance(points[0]) <= distance(points[last]) ? 0 : last;
+}
+
+/**
  * The points that shape a line, arrow, or polygon, as [x, y] pairs, or null
  * for text and for objects without usable points.
  */
@@ -324,6 +357,94 @@ function linkedTransform(annotation, scene) {
     return image && isValidBox(image) ? imageTransform(image, annotation.sourceImageFrame) : null;
 }
 
+// Issue #538: how far, in the label's own (source image) pixels, a pointer
+// line's label end can be from the label's box and still count as touching it.
+const POINTER_TOUCH_TOLERANCE = 2;
+
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+
+function distanceToBox([x, y], box) {
+    return Math.hypot(Math.max(box.x - x, 0, x - box.x - box.width), Math.max(box.y - y, 0, y - box.y - box.height));
+}
+
+const sameFrame = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+
+// Only source endpoints that already touch their own label participate.
+function attachedEnd(line, label) {
+    if (!isPointerLineFor(line, label) || line.sourceImageId !== label.sourceImageId ||
+        !isValidBox(line.sourceImageFrame) || !isValidBox(label.sourceImageFrame) ||
+        !sameFrame(line.sourceImageFrame, label.sourceImageFrame)) return -1;
+    const box = textBox(label);
+    const index = labelEndIndex(line, box);
+    return index >= 0 && distanceToBox(linePoints(line)[index], box) <= POINTER_TOUCH_TOLERANCE ? index : -1;
+}
+
+// Imported PowerPoint connectors also have labelId, but their vertices
+// are recorded in the slide's image frame by the importer.
+function isEditorPointer(line) {
+    return typeof line?.labelId === "string" && !line.source;
+}
+
+// Move the upright label as little as possible. If its box cannot contain
+// every endpoint, keep its center and clip each attached end independently.
+function pointerLineShift(label, shown, scene, transform) {
+    if (transform.preservesLabelBox || !Array.isArray(scene.annotations)) return [0, 0];
+    const box = textBox(shown);
+    let range = null;
+    for (const line of scene.annotations) {
+        // Explicit pointers follow the upright label directly.
+        if (isEditorPointer(line)) continue;
+        const index = attachedEnd(line, label);
+        if (index < 0) continue;
+        const [x, y] = transform.map(linePoints(line)[index]);
+        // Where the box's top-left corner can be with (x, y) on or in the box.
+        const reach = { x0: x - box.width, x1: x, y0: y - box.height, y1: y };
+        if (!range) {
+            range = reach;
+            continue;
+        }
+        const both = {
+            x0: Math.max(range.x0, reach.x0), x1: Math.min(range.x1, reach.x1),
+            y0: Math.max(range.y0, reach.y0), y1: Math.min(range.y1, reach.y1),
+        };
+        if (both.x0 > both.x1 || both.y0 > both.y1) return [0, 0];
+        range = both;
+    }
+    if (!range) return [0, 0];
+    return [clamp(box.x, range.x0, range.x1) - box.x, clamp(box.y, range.y0, range.y1) - box.y];
+}
+
+// An explicit pointer uses the label's upright coordinate system at its
+// attached end. Its other vertices use the image transform as usual.
+function labelPoint(point, fromBox, toBox, scale) {
+    return [toBox.x + (point[0] - fromBox.x) * scale, toBox.y + (point[1] - fromBox.y) * scale];
+}
+
+/** A linked annotation mapped onto its image, with a label kept on its pointer lines (Issue #538). */
+function drawnLinkedAnnotation(annotation, transform, scene) {
+    const mapped = mapLinkedAnnotation(annotation, transform);
+    if (mapped === annotation || transform.preservesLabelBox) return mapped;
+    if (annotation.type === "line" || annotation.type === "arrow") {
+        for (const label of scene.annotations || []) {
+            if (label?.type !== "text" || typeof label.text !== "string") continue;
+            const index = attachedEnd(annotation, label);
+            if (index < 0) continue;
+            const box = textBox(drawnLinkedAnnotation(label, transform, scene));
+            if (isEditorPointer(annotation)) {
+                mapped.points[index] = labelPoint(linePoints(annotation)[index], textBox(label), box, transform.scale);
+                break;
+            }
+            const [x, y] = mapped.points[index];
+            mapped.points[index] = [clamp(x, box.x, box.x + box.width), clamp(y, box.y, box.y + box.height)];
+            break;
+        }
+        return mapped;
+    }
+    if (annotation.type !== "text") return mapped;
+    const [dx, dy] = pointerLineShift(annotation, mapped, scene, transform);
+    return dx || dy ? { ...mapped, x: mapped.x + dx, y: mapped.y + dy } : mapped;
+}
+
 /**
  * An annotation as it is drawn, in scene pixels: a linked annotation is mapped
  * onto its image's current box; any other annotation is returned as-is.
@@ -331,7 +452,7 @@ function linkedTransform(annotation, scene) {
  */
 export function displayedAnnotation(annotation, scene) {
     const transform = linkedTransform(annotation, scene);
-    return transform ? mapLinkedAnnotation(annotation, transform) : annotation;
+    return transform ? drawnLinkedAnnotation(annotation, transform, scene) : annotation;
 }
 
 const round2 = (value) => Math.round(value * 100) / 100;
@@ -351,7 +472,13 @@ export function storeAnnotationGeometry(annotation, displayed, scene) {
     const toStored = (point) => (transform ? transform.unmap(point) : point).map(round2);
 
     if (annotation.type === "text") {
-        const box = textBox(displayed);
+        // Issue #538: `displayed` includes any move that keeps the label on its
+        // pointer lines. That move is worked out again every time the label is
+        // drawn, so it is taken off here instead of being stored.
+        const [shiftX, shiftY] = transform
+            ? pointerLineShift(annotation, mapLinkedAnnotation(annotation, transform), scene, transform)
+            : [0, 0];
+        const box = textBox({ ...displayed, x: displayed.x - shiftX, y: displayed.y - shiftY });
         const fontSize = box.fontSize / scale;
         const [centerX, centerY] = toStored([box.x + box.width / 2, box.y + box.height / 2]);
         annotation.fontSize = round2(fontSize);
@@ -363,7 +490,27 @@ export function storeAnnotationGeometry(annotation, displayed, scene) {
 
     const points = annotationPoints(displayed);
     if (!points) return;
-    const stored = points.map(toStored);
+    const previous = transform && (annotation.type === "line" || annotation.type === "arrow")
+        ? annotationPoints(displayedAnnotation(annotation, scene)) : null;
+    const original = annotationPoints(annotation);
+    const stored = points.map((point, index) => {
+        // Editing another vertex or the stroke must preserve the source
+        // coordinate of a visually clipped endpoint.
+        if (previous?.[index]?.every((value, axis) => value === point[axis])) return original[index];
+        return toStored(point);
+    });
+    if (transform && !transform.preservesLabelBox && isEditorPointer(annotation) &&
+        (annotation.type === "line" || annotation.type === "arrow")) {
+        const label = scene.annotations?.find((item) => item?.type === "text" && item.id === annotation.labelId &&
+            item.sourceImageId === annotation.sourceImageId && isValidBox(item.sourceImageFrame) &&
+            sameFrame(item.sourceImageFrame, annotation.sourceImageFrame));
+        if (label) {
+            const box = textBox(displayedAnnotation(label, scene));
+            if (distanceToBox(points[0], box) < 0.000001) {
+                stored[0] = labelPoint(points[0], box, textBox(label), 1 / scale).map(round2);
+            }
+        }
+    }
     const hasEndpoints = [annotation.x1, annotation.y1, annotation.x2, annotation.y2].every(isNumber);
     if (hasEndpoints && stored.length === 2) {
         [[annotation.x1, annotation.y1], [annotation.x2, annotation.y2]] = stored;
@@ -673,7 +820,7 @@ export function objectsAt(scene, point) {
         const annotation = annotations[index];
         if (!annotation) return false;
         const transform = linkedTransform(annotation, scene);
-        if (!annotationHit(transform ? mapLinkedAnnotation(annotation, transform) : annotation, point)) return false;
+        if (!annotationHit(transform ? drawnLinkedAnnotation(annotation, transform, scene) : annotation, point)) return false;
         if (transform && clipsToCrop(annotation)) {
             const image = images.find((candidate) => candidate && candidate.id === annotation.sourceImageId);
             const visible = visibleCropPolygon(image, transform);
@@ -801,7 +948,7 @@ export function renderScene(scene, { selectedIndex, cropMode = false, selectedAn
             const entry = imagesById.get(annotation.sourceImageId);
             if (entry && isValidBox(entry.image) && isValidBox(annotation.sourceImageFrame)) {
                 const transform = imageTransform(entry.image, annotation.sourceImageFrame);
-                toRender = mapLinkedAnnotation(annotation, transform);
+                toRender = drawnLinkedAnnotation(annotation, transform, scene);
                 const isEditingCrop = cropMode && entry.index === selectedIndex;
                 if (clipsToCrop(annotation) && !isEditingCrop) clipPoints = visibleCropPolygon(entry.image, transform);
             } else {
